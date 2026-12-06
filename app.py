@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -9,7 +8,6 @@ from pathlib import Path
 # --------------------------------------------------
 # PAGE CONFIGURATION
 # --------------------------------------------------
-
 st.set_page_config(
     page_title="UPI Fraud Detection Dashboard",
     page_icon="💳",
@@ -17,10 +15,7 @@ st.set_page_config(
 )
 
 st.title("💳 AI-Based Fraud Detection in Digital Payment Gateways")
-st.markdown(
-    "### UPI Transaction Analysis using Random Forest and XGBoost"
-)
-
+st.markdown("### UPI Transaction Analysis using Random Forest and XGBoost")
 st.caption(
     "Academic research prototype | Transaction classification and model comparison"
 )
@@ -28,7 +23,6 @@ st.caption(
 # --------------------------------------------------
 # LOAD TRAINED MODELS
 # --------------------------------------------------
-
 @st.cache_resource
 def load_models():
     base_path = Path(__file__).parent
@@ -37,6 +31,9 @@ def load_models():
     xgb_model = joblib.load(base_path / "xgboost_upi.pkl")
     preprocessor = joblib.load(base_path / "upi_preprocessor.pkl")
     feature_columns = joblib.load(base_path / "upi_feature_columns.pkl")
+
+    # Convert saved feature names into a normal Python list.
+    feature_columns = list(feature_columns)
 
     return rf_model, xgb_model, preprocessor, feature_columns
 
@@ -49,58 +46,122 @@ except Exception as e:
     st.error(f"Unable to load model files: {e}")
 
 # --------------------------------------------------
-# MODEL INFORMATION
+# DETECT WHICH COLUMNS THE PREPROCESSOR TREATS AS NUMERIC
 # --------------------------------------------------
+def get_numeric_columns(fitted_preprocessor):
+    """
+    Finds columns passed through a median-imputation pipeline.
+    These columns must contain numeric values before transform().
+    """
+    numeric_columns = []
 
+    for name, transformer, columns in getattr(
+        fitted_preprocessor, "transformers_", []
+    ):
+        if name == "remainder" or transformer == "drop":
+            continue
+
+        steps = getattr(transformer, "named_steps", None)
+
+        if steps:
+            for step in steps.values():
+                if (
+                    hasattr(step, "strategy")
+                    and getattr(step, "strategy", None) == "median"
+                ):
+                    numeric_columns.extend(list(columns))
+                    break
+        elif (
+            hasattr(transformer, "strategy")
+            and getattr(transformer, "strategy", None) == "median"
+        ):
+            numeric_columns.extend(list(columns))
+
+    return list(dict.fromkeys(numeric_columns))
+
+
+# --------------------------------------------------
+# CATEGORY OPTIONS FROM THE FITTED ONE-HOT ENCODER
+# --------------------------------------------------
+def get_category_options(fitted_preprocessor):
+    options = {}
+
+    for name, transformer, columns in getattr(
+        fitted_preprocessor, "transformers_", []
+    ):
+        if name == "remainder" or transformer == "drop":
+            continue
+
+        steps = getattr(transformer, "named_steps", {})
+        for step in steps.values():
+            if hasattr(step, "categories_"):
+                for col, categories in zip(columns, step.categories_):
+                    options[col] = [
+                        value for value in categories if pd.notna(value)
+                    ]
+
+    return options
+
+
+def convert_numeric_inputs(input_df, numeric_columns):
+    """
+    Convert Yes/No text values to 1/0 only when the fitted
+    preprocessor expects that particular column to be numeric.
+    Other categorical columns remain unchanged.
+    """
+    yes_no_mapping = {
+        "yes": 1,
+        "no": 0,
+        "true": 1,
+        "false": 0
+    }
+
+    for column in numeric_columns:
+        if column not in input_df.columns:
+            continue
+
+        value = input_df.at[0, column]
+
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+
+            if cleaned in yes_no_mapping:
+                input_df.at[0, column] = yes_no_mapping[cleaned]
+            else:
+                converted = pd.to_numeric(value, errors="coerce")
+                input_df.at[0, column] = converted
+        else:
+            input_df.at[0, column] = pd.to_numeric(
+                value, errors="coerce"
+            )
+
+    return input_df
+
+
+# --------------------------------------------------
+# SIDEBAR
+# --------------------------------------------------
 st.sidebar.title("Project Information")
 st.sidebar.write("**Dataset:** Indian Banking Transactions 2019–2024")
 st.sidebar.write("**Transaction Type:** UPI")
 st.sidebar.write("**Algorithms:** Random Forest and XGBoost")
 
 st.sidebar.info(
-    "This is an academic research prototype. "
-    "Its current evaluation results do not establish reliable "
-    "real-world fraud detection performance."
+    "This is an academic research prototype. Its current evaluation "
+    "results do not establish reliable real-world fraud detection performance."
 )
 
 # --------------------------------------------------
 # MAIN DASHBOARD
 # --------------------------------------------------
-
 if models_loaded:
-
     st.success("Both trained machine learning models loaded successfully.")
 
-    st.divider()
+    numeric_columns = get_numeric_columns(preprocessor)
+    category_options = get_category_options(preprocessor)
 
-    st.subheader("Enter UPI Transaction Details")
-
-    # Extract categorical options from fitted preprocessing pipeline
-    def get_category_options():
-        options = {}
-
-        try:
-            for name, transformer, columns in preprocessor.transformers_:
-                if name == "remainder" or transformer == "drop":
-                    continue
-
-                steps = getattr(transformer, "named_steps", {})
-                for step in steps.values():
-                    if hasattr(step, "categories_"):
-                        for col, categories in zip(columns, step.categories_):
-                            clean_categories = [
-                                value for value in categories
-                                if pd.notna(value)
-                            ]
-                            options[col] = clean_categories
-        except Exception:
-            pass
-
-        return options
-
-    category_options = get_category_options()
-
-    # Fallback options if encoder categories cannot be read
+    # Fallback values are used only when the fitted encoder does not
+    # expose categories for a field.
     fallback_options = {
         "account_type": ["Savings", "Current", "Salary", "NRI", "Fixed Deposit"],
         "transaction_direction": ["Debit", "Credit"],
@@ -122,6 +183,11 @@ if models_loaded:
     }
 
     def choose_value(column, label):
+        # If this column is numeric in the fitted pipeline, collect
+        # Yes/No as readable choices and convert it before preprocessing.
+        if column in numeric_columns and column == "has_loan":
+            return st.selectbox(label, ["Yes", "No"], key=column)
+
         choices = category_options.get(
             column,
             fallback_options.get(column, [])
@@ -132,8 +198,10 @@ if models_loaded:
 
         return st.text_input(label, key=column)
 
-    with st.form("transaction_form"):
+    st.divider()
+    st.subheader("Enter UPI Transaction Details")
 
+    with st.form("transaction_form"):
         col1, col2 = st.columns(2)
 
         with col1:
@@ -172,10 +240,7 @@ if models_loaded:
                 value=12
             )
 
-            account_type = choose_value(
-                "account_type", "Account Type"
-            )
-
+            account_type = choose_value("account_type", "Account Type")
             transaction_direction = choose_value(
                 "transaction_direction", "Transaction Direction"
             )
@@ -184,15 +249,10 @@ if models_loaded:
             merchant_category = choose_value(
                 "merchant_category", "Merchant Category"
             )
-
             state = choose_value("state", "State")
-
             channel = choose_value("channel", "Transaction Channel")
-
             kyc_status = choose_value("kyc_status", "KYC Status")
-
             has_loan = choose_value("has_loan", "Has Loan")
-
             loan_type = choose_value("loan_type", "Loan Type")
 
         submitted = st.form_submit_button(
@@ -203,9 +263,7 @@ if models_loaded:
     # --------------------------------------------------
     # PREDICTION
     # --------------------------------------------------
-
     if submitted:
-
         input_data = {
             "account_type": account_type,
             "transaction_amount": transaction_amount,
@@ -222,12 +280,23 @@ if models_loaded:
             "transaction_hour": transaction_hour
         }
 
-        input_df = pd.DataFrame([input_data])
-
         try:
-            input_df = input_df.reindex(
-                columns=feature_columns
-            )
+            input_df = pd.DataFrame([input_data])
+
+            # Match the exact feature order used during model training.
+            input_df = input_df.reindex(columns=feature_columns)
+
+            # Important fix:
+            # If has_loan belongs to the numeric/median-imputation branch,
+            # convert "Yes"/"No" into 1/0 before calling transform().
+            input_df = convert_numeric_inputs(input_df, numeric_columns)
+
+            # Ensure numeric pipeline columns really are numeric.
+            for column in numeric_columns:
+                if column in input_df.columns:
+                    input_df[column] = pd.to_numeric(
+                        input_df[column], errors="coerce"
+                    )
 
             processed_data = preprocessor.transform(input_df)
 
@@ -237,13 +306,23 @@ if models_loaded:
             rf_classes = list(rf_model.classes_)
             xgb_classes = list(xgb_model.classes_)
 
-            rf_probability = rf_model.predict_proba(processed_data)[0][
-                rf_classes.index(1)
-            ]
+            if 1 not in rf_classes or 1 not in xgb_classes:
+                raise ValueError(
+                    "The loaded models do not contain class label 1. "
+                    "Please verify the target labels used during training."
+                )
 
-            xgb_probability = xgb_model.predict_proba(processed_data)[0][
-                xgb_classes.index(1)
-            ]
+            rf_probability = float(
+                rf_model.predict_proba(processed_data)[0][
+                    rf_classes.index(1)
+                ]
+            )
+
+            xgb_probability = float(
+                xgb_model.predict_proba(processed_data)[0][
+                    xgb_classes.index(1)
+                ]
+            )
 
             st.divider()
             st.header("Prediction Results")
@@ -262,8 +341,7 @@ if models_loaded:
                     "Estimated Fraud Probability",
                     f"{rf_probability * 100:.2f}%"
                 )
-
-                st.progress(float(rf_probability))
+                st.progress(float(np.clip(rf_probability, 0, 1)))
 
             with result2:
                 st.subheader("⚡ XGBoost")
@@ -277,11 +355,9 @@ if models_loaded:
                     "Estimated Fraud Probability",
                     f"{xgb_probability * 100:.2f}%"
                 )
-
-                st.progress(float(xgb_probability))
+                st.progress(float(np.clip(xgb_probability, 0, 1)))
 
             st.divider()
-
             st.subheader("Model Comparison")
 
             comparison = pd.DataFrame({
@@ -307,16 +383,16 @@ if models_loaded:
                 x="Model",
                 y="Fraud Probability (%)",
                 color="Model",
-                title="Fraud Probability Comparison"
+                title="Fraud Probability Comparison",
+                range_y=[0, 100]
             )
-
             st.plotly_chart(chart, use_container_width=True)
 
             if rf_prediction != xgb_prediction:
                 st.warning(
                     "The two models disagree. This transaction needs "
-                    "further review; neither prediction should be "
-                    "treated as a confirmed fraud decision."
+                    "further review; neither prediction should be treated "
+                    "as a confirmed fraud decision."
                 )
             else:
                 st.info(
@@ -332,11 +408,15 @@ if models_loaded:
 
         except Exception as e:
             st.error(f"Prediction error: {e}")
+            st.warning(
+                "If this error continues, the input data types and the "
+                "preprocessor used during model training must be checked "
+                "together."
+            )
 
     # --------------------------------------------------
     # FOOTER
     # --------------------------------------------------
-
     st.divider()
     st.subheader("About This Project")
 
@@ -356,6 +436,6 @@ if models_loaded:
 
 else:
     st.error(
-        "Model files could not be loaded. "
-        "Please verify that all four .pkl files are present in the repository."
+        "Model files could not be loaded. Please verify that all four "
+        ".pkl files are present in the repository."
     )
